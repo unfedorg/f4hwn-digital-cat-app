@@ -1,0 +1,11 @@
+# Build artifacts
+*.elf
+*.bin
+*.map
+*.app
+*.o
+*.d
+
+# OS / editor
+.DS_Store
+Thumbs.db
