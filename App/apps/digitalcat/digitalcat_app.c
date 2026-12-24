@@ -21,15 +21,16 @@
  *   ID;              -> ID020;
  *   FA; / FA<11d>;   -> VFO A frequency get/set (Hz, mapped to 10 Hz units)
  *   FB; / FB<11d>;   -> VFO B frequency get/set (mapped to VFO A)
+ *   FR; / FR0;       -> RX VFO get/select (VFO A only; others -> ?;)
  *   MD; / MD<n>;     -> Mode get/set: 2=USB, 4=FM, 5=AM (1=LSB -> ?;)
  *   IF;              -> Standard 38-byte status frame
  *   TX; TX0; TX1;    -> PTT ON (FM only, guarded by tx_state + USB DTR + TOT)
  *   RX;              -> PTT OFF
  *   SM0;             -> RSSI S-meter (SM00000..SM00030;)
+ *   RM;              -> Dummy SWR/ALC meter (RM10000;RM30000;)
  *   <unknown>;       -> ?;
  *
  * Keys:
- *   1     Toggle serial port (USB-C CDC <-> K-plug UART 38400 baud)
  *   EXIT  Stop TX (if active), restore radio state, return to main FW
  */
 
@@ -40,7 +41,6 @@
 
 /* ---- Configurable safety constants ---- */
 #define CAT_TOT_MS          25000u   /* Hardware TX timeout: 25 s */
-#define CAT_KPLUG_BAUD      38400u   /* K-plug UART baud rate */
 #define CAT_CMD_MAX         32u      /* Max CAT command length */
 #define CAT_UI_MS           100u     /* UI refresh period (ms) */
 #define CAT_DBG_LEN         20u      /* Bottom debug text max chars */
@@ -70,9 +70,11 @@ static struct {
     uint32_t f_min;
     uint32_t f_max;
     uint8_t  mod;           /* MOD_FM / MOD_AM / MOD_USB */
-    uint8_t  port;          /* APP_SERIAL_USB / APP_SERIAL_KPLUG */
     bool     tx;
     bool     link_ok;
+    bool     dtr_ok;        /* APP_SERIAL_HOST (USB DTR) currently asserted */
+    bool     seen_cmd;      /* received a CAT command since last USB enum */
+    bool     tx_had_dtr;    /* DTR was asserted when TX started */
     bool     dirty;
     bool     act_blink;     /* toggled on every valid CAT command */
 
@@ -184,7 +186,7 @@ static void start_tx(void)
         g.dirty = true;
         return;
     }
-    if (g.port == APP_SERIAL_USB && !g.link_ok) {
+    if (!g.link_ok) {
         copy_str(g.dbg, "TX NO HOST", CAT_DBG_LEN);
         g.dirty = true;
         return;
@@ -194,13 +196,14 @@ static void start_tx(void)
     apply_freq(g.freq);
     A->led(true);
     g.tx = true;
+    g.tx_had_dtr = g.dtr_ok;
     g.tx_start_ms = A->ticks_ms();
     g.dirty = true;
 }
 
 static void cat_send(const char *s, uint16_t len)
 {
-    g.A->serial_write(g.port, s, len);
+    g.A->serial_write(APP_SERIAL_USB, s, len);
 }
 
 static void cat_err(void)
@@ -244,6 +247,8 @@ static void handle_cmd(void)
     }
     g.dbg[3u + k] = ';';
     g.dbg[4u + k] = '\0';
+    g.seen_cmd = true;
+    g.link_ok = true;
     g.act_blink = !g.act_blink;
     g.dirty = true;
 
@@ -273,6 +278,18 @@ static void handle_cmd(void)
                 apply_freq(g.freq);
             return;
         }
+        cat_err();
+        return;
+    }
+
+    /* FR; / FR0; (VFO A only) */
+    if (c[0] == 'F' && c[1] == 'R') {
+        if (n == 2u) {
+            cat_send("FR0;", 4u);
+            return;
+        }
+        if (n == 3u && c[2] == '0')
+            return;
         cat_err();
         return;
     }
@@ -352,6 +369,12 @@ static void handle_cmd(void)
         return;
     }
 
+    /* RM; -> Dummy SWR/ALC meters (UV-K5 has no SWR/ALC sensors) */
+    if (n == 2u && c[0] == 'R' && c[1] == 'M') {
+        cat_send("RM10000;RM30000;", 16u);
+        return;
+    }
+
     cat_err();
 }
 
@@ -362,9 +385,8 @@ static void draw_ui(uint32_t now)
     A->status_clear();
 
     /* Status bar: title + RX/TX badge + link indicator */
-    A->print_tiny("DIGI CAT", 0, 0, true, true);
-    A->print_inverse(g.tx ? " TX " : " RX ", 52, 0, true, true, 76);
-    A->print_tiny(g.port == APP_SERIAL_USB ? "USB" : "KPL", 84, 0, true, true);
+    A->print_tiny("Digital CAT", 0, 0, true, true);
+    A->print_inverse(g.tx ? " TX " : " RX ", 76, 0, true, true, 100);
     A->print_tiny(g.link_ok ? (g.act_blink ? "*" : "o") : "-", 112, 0, true, true);
 
     /* Large frequency readout + modulation label */
@@ -390,8 +412,7 @@ static void draw_ui(uint32_t now)
         char *p = rbuf;
         *p++ = 'R'; *p++ = 'S'; *p++ = 'S'; *p++ = 'I'; *p++ = ' ';
         p = A->append_i32(p, g.A->rssi_dbm());
-        *p++ = 'd'; *p++ = 'B'; *p++ = 'm'; *p++ = ' ';
-        *p++ = '1'; *p++ = ':'; *p++ = 'P'; *p++ = 'O'; *p++ = 'R'; *p++ = 'T';
+        *p++ = 'd'; *p++ = 'B'; *p++ = 'm';
         *p = '\0';
         A->print_tiny(rbuf, 0, 34, false, true);
     }
@@ -407,22 +428,25 @@ static void draw_ui(uint32_t now)
 static void poll_serial(uint32_t now)
 {
     const app_api_t *A = g.A;
-    uint32_t baud = (g.port == APP_SERIAL_KPLUG) ? CAT_KPLUG_BAUD : 0u;
-    uint8_t st = A->serial_ctl(g.port, baud);
-    bool host = (g.port == APP_SERIAL_USB) ? ((st & APP_SERIAL_HOST) != 0u) : ((st & APP_SERIAL_OK) != 0u);
+    uint8_t st = A->serial_ctl(APP_SERIAL_USB, 0u);
+    bool dtr = (st & APP_SERIAL_HOST) != 0u;
+    if (st & APP_SERIAL_ENUM)
+        g.seen_cmd = false;
+    g.dtr_ok = dtr;
+    bool host = dtr || g.seen_cmd;
     if (host != g.link_ok) {
         g.link_ok = host;
         g.dirty = true;
     }
-    /* UART error / disconnect guard: drop TX immediately */
+    /* USB disconnect / error guard: drop TX immediately */
     if (g.tx) {
-        if ((st & (APP_SERIAL_LOST | APP_SERIAL_TIMEOUT | APP_SERIAL_ENUM)) || !host)
+        if ((st & (APP_SERIAL_LOST | APP_SERIAL_TIMEOUT | APP_SERIAL_ENUM)) || (g.tx_had_dtr && !dtr))
             stop_tx("LINK DROP");
     }
 
     uint8_t rx[32];
     uint16_t got;
-    while ((got = A->serial_read(g.port, rx, sizeof(rx))) > 0u) {
+    while ((got = A->serial_read(APP_SERIAL_USB, rx, sizeof(rx))) > 0u) {
         for (uint16_t i = 0; i < got; i++) {
             uint8_t ch = rx[i];
             if (ch == '\r' || ch == '\n')
@@ -447,9 +471,11 @@ void app_main(const app_api_t *api)
 {
     g.A = api;
     g.tx = false;
-    g.port = APP_SERIAL_USB;
     g.cmd_len = 0u;
     g.link_ok = false;
+    g.dtr_ok = false;
+    g.seen_cmd = false;
+    g.tx_had_dtr = false;
     g.act_blink = false;
     copy_str(g.dbg, "READY", CAT_DBG_LEN);
 
@@ -474,7 +500,7 @@ void app_main(const app_api_t *api)
     apply_rx();
 
     /* Claim serial port immediately (blocks resident parser / K5Viewer) */
-    (void)api->serial_ctl(g.port, 0u);
+    (void)api->serial_ctl(APP_SERIAL_USB, 0u);
 
     g.ui_ms = api->ticks_ms();
     g.dirty = true;
@@ -489,17 +515,8 @@ void app_main(const app_api_t *api)
         poll_serial(now);
 
         uint8_t key = api->get_key();
-        if (key == APP_KEY_EXIT) {
+        if (key == APP_KEY_EXIT)
             break;
-        } else if (key == APP_KEY_1) {
-            if (g.tx)
-                stop_tx("PORT SW");
-            g.port = (g.port == APP_SERIAL_USB) ? APP_SERIAL_KPLUG : APP_SERIAL_USB;
-            g.cmd_len = 0u;
-            g.link_ok = false;
-            g.dirty = true;
-            copy_str(g.dbg, g.port == APP_SERIAL_USB ? "PORT: USB" : "PORT: KPLUG", CAT_DBG_LEN);
-        }
 
         if (g.dirty || (now - g.ui_ms) >= CAT_UI_MS) {
             draw_ui(now);
